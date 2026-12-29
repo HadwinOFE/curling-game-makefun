@@ -54,6 +54,7 @@
   ol.board li { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px dashed rgba(255,255,255,.08); }
   ol.board li:last-child { border-bottom: none; }
   .muted { color: #8fb6da; font-size: 12.5px; line-height: 1.5; }
+  .diff-row button{font-size:13px;padding:8px 4px} @media(max-width:560px){h1{font-size:22px}.panel{width:92vw}button{min-height:44px}}
   kbd { background: rgba(255,255,255,.14); border-radius: 4px; padding: 0 5px; font-family: inherit; }
 </style>
 </head>
@@ -92,7 +93,11 @@
       <p class="muted" id="boardEmpty">No finished matches yet. Win one and etch your name in the ice.</p>
     </div>
 
+    <div class="card"><h2>AI difficulty</h2><div class="row diff-row">
+<button data-diff="rookie">🌱 Rookie</button><button data-diff="club" class="active">🥌 Club</button><button data-diff="skip">🏆 Skip</button></div>
+<p class="muted" style="margin-top:6px">Skip reads guards and freezes; Rookie just draws.</p></div>
     <div class="row">
+      <button id="soundBtn">🔊 Sound on</button>
       <button id="newMatch">↻ New match</button>
     </div>
 
@@ -150,9 +155,25 @@ let drag = null;        // {x,y} current pointer pos while aiming
 let settleTimer = 0;
 let aiTimer = 0;
 let message = "";
+let difficulty="club"; const DIFF={rookie:{err:30,takeout:0,guard:0},club:{err:17,takeout:46,guard:0},skip:{err:8,takeout:70,guard:1}};
+let trail=[]; let soundOn=true;
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+
+/* ---- WebAudio: all sounds synthesized, zero assets ---- */
+let AC=null;
+function ac(){ if(!soundOn) return null; if(!AC) AC=new (window.AudioContext||window.webkitAudioContext)(); if(AC.state==="suspended")AC.resume(); return AC; }
+function tone(f,dur,type,gain,slide){ const c=ac(); if(!c)return; const o=c.createOscillator(),g=c.createGain(); o.type=type||"sine"; o.frequency.value=f; if(slide)o.frequency.exponentialRampToValueAtTime(slide,c.currentTime+dur); g.gain.setValueAtTime(gain||.12,c.currentTime); g.gain.exponentialRampToValueAtTime(.0001,c.currentTime+dur); o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime+dur); }
+function noise(dur,gain,freq){ const c=ac(); if(!c)return; const b=c.createBuffer(1,c.sampleRate*dur,c.sampleRate),d=b.getChannelData(0); for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*(1-i/d.length); const src=c.createBufferSource(); src.buffer=b; const f=c.createBiquadFilter(); f.type="bandpass"; f.frequency.value=freq||1200; const g=c.createGain(); g.gain.value=gain; src.connect(f).connect(g).connect(c.destination); src.start(); }
+const sfx={
+ release(){noise(.25,.08,700); tone(180,.2,"sine",.05,90)},
+ hit(v){const k=Math.min(1,Math.abs(v)/260); tone(1400+900*k,.09,"triangle",.16*k); noise(.06,.12*k,2600)},
+ sweep(){noise(.18,.05,1800)},
+ score(good){[523,659,784].forEach((f,i)=>setTimeout(()=>tone(good?f:f/2,.28,"triangle",.1),i*110))},
+ button(){tone(660,.07,"sine",.06)}
+};
 
 /* ---------------- game flow ---------------- */
 
@@ -188,7 +209,7 @@ function throwStone(team, angle, speed, spin) {
     team, spin, angle: Math.random() * Math.PI * 2,
     va: spin * 1.6, moving: true, fresh: true
   });
-  thrown[team]++;
+  thrown[team]++; trail=[]; sfx.release();
   phase = "rolling";
   sweepBtn.disabled = team !== "red";
 }
@@ -210,7 +231,7 @@ function scoreEnd() {
 function finishEnd() {
   const res = scoreEnd();
   if (res.red > 0) hammer = "yellow"; else if (res.yellow > 0) hammer = "red"; // scorer loses hammer
-  scores.push({ red: res.red, yellow: res.yellow });
+  scores.push({ red: res.red, yellow: res.yellow }); sfx.score(res.red>0);
   renderScore();
   if (end >= ENDS) return finishMatch(res.note);
   phase = "endDone";
@@ -249,17 +270,18 @@ function aiThrow() {
   if (theirs.length) {
     theirs.sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
     const bestMine = mine.length ? Math.min(...mine.map(s => dist(s, HOUSE))) : Infinity;
-    if (dist(theirs[0], HOUSE) < bestMine && dist(theirs[0], HOUSE) < 46) {
+    if (dist(theirs[0], HOUSE) < bestMine && dist(theirs[0], HOUSE) < DIFF[difficulty].takeout) {
       tx = theirs[0].x; ty = theirs[0].y; extra = 95; // takeout weight
     }
   }
   // Gaussian-ish error: sum of uniforms
   const err = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
-  tx += err() * 17; ty += err() * 20;
+  const E=DIFF[difficulty].err; tx += err() * E; ty += err() * E*1.18;
+  if(DIFF[difficulty].guard && mine.length && !theirs.length && thrown.yellow<2){ ty=HOUSE.y+118; } // Skip throws a centre guard early
   const dx = tx - START.x, dy = ty - START.y;
   const d = Math.hypot(dx, dy);
   // Speed so friction stops the stone near the target: v = sqrt(2*a*d)
-  let speed = Math.sqrt(2 * FRICTION * (d + 6)) + extra + err() * 14;
+  let speed = Math.sqrt(2 * FRICTION * (d + 6)) + extra + err() * (difficulty==="skip"?6:difficulty==="rookie"?24:14);
   speed = clamp(speed, MIN_SPEED, MAX_SPEED);
   const spin = Math.random() < 0.45 ? (Math.random() < 0.5 ? -1 : 1) : 0;
   // Compensate aim for expected curl drift
@@ -295,7 +317,7 @@ function stepPhysics(dt) {
     const dec = FRICTION * (isSwept ? SWEEP_FRICTION : 1) * dt;
     const ns = Math.max(0, speed - dec);
     s.vx *= ns / speed; s.vy *= ns / speed;
-    s.x += s.vx * dt; s.y += s.vy * dt;
+    s.x += s.vx * dt; s.y += s.vy * dt; if(s.fresh){trail.push({x:s.x,y:s.y}); if(trail.length>300)trail.shift();}
     s.angle += s.va * dt;
     s.va *= Math.pow(0.55, dt); // rotation bleeds off slowly
     if (ns < STOP_EPS) { s.vx = s.vy = 0; s.moving = false; }
@@ -324,7 +346,7 @@ function stepPhysics(dt) {
         b.vx += impulse * nx; b.vy += impulse * ny;
         a.moving = b.moving = true;
         // Impact transfers a little rotation — struck stones wobble off line
-        b.va += (Math.random() - 0.5) * 0.8;
+        b.va += (Math.random() - 0.5) * 0.8; sfx.hit(rvn);
         anyMoving = true;
       }
     }
@@ -465,6 +487,7 @@ function draw() {
     m.a *= 0.995;
   }
   brushTrail = brushTrail.filter(m => m.a > 0.03);
+  if(trail.length>1){ctx.beginPath();ctx.moveTo(trail[0].x,trail[0].y);for(const t of trail)ctx.lineTo(t.x,t.y);ctx.strokeStyle="rgba(31,111,184,.35)";ctx.lineWidth=2;ctx.setLineDash([2,5]);ctx.stroke();ctx.setLineDash([]);}
   // shot-rock marker: ring around the current closest stone
   const inHouse = stones.filter(s => dist(s, HOUSE) <= RINGS[0] + STONE_R)
                         .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
@@ -571,13 +594,15 @@ document.getElementById("spinR").onclick = () => setSpin(1);
 
 function setSweep(on) {
   sweeping = on && phase === "rolling";
-  sweepBtn.classList.toggle("sweeping", sweeping);
+  sweepBtn.classList.toggle("sweeping", sweeping); if(sweeping)sfx.sweep();
 }
 sweepBtn.addEventListener("pointerdown", e => { e.preventDefault(); setSweep(true); });
 addEventListener("pointerup", () => setSweep(false));
 addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); setSweep(true); } });
 addEventListener("keyup", e => { if (e.code === "Space") setSweep(false); });
-document.getElementById("newMatch").onclick = resetMatch;
+document.getElementById("newMatch").onclick = ()=>{sfx.button();resetMatch();};
+document.querySelectorAll("[data-diff]").forEach(b=>b.onclick=()=>{difficulty=b.dataset.diff;document.querySelectorAll("[data-diff]").forEach(x=>x.classList.toggle("active",x===b));sfx.button();setStatus("AI difficulty: <b>"+difficulty+"</b>. New match to feel it from end 1.");});
+document.getElementById("soundBtn").onclick=e=>{soundOn=!soundOn;e.target.textContent=soundOn?"🔊 Sound on":"🔇 Sound off";if(soundOn)sfx.button();};
 
 /* ---------------- main loop ---------------- */
 
